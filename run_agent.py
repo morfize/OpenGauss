@@ -1561,11 +1561,11 @@ class AIAgent:
         if self._memory_store:
             self._memory_store.load_from_disk()
 
-    def _responses_tools(self, tools: Optional[List[Dict[str, Any]]] = None) -> Optional[List[Dict[str, Any]]]:
+    def _responses_tools(self, tools: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """Convert chat-completions tool schemas to Responses function-tool schemas."""
         source_tools = tools if tools is not None else self.tools
         if not source_tools:
-            return None
+            return []
 
         converted: List[Dict[str, Any]] = []
         for item in source_tools:
@@ -1580,7 +1580,7 @@ class AIAgent:
                 "strict": False,
                 "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
             })
-        return converted or None
+        return converted
 
     @staticmethod
     def _split_responses_tool_id(raw_id: Any) -> tuple[Optional[str], Optional[str]]:
@@ -1830,44 +1830,45 @@ class AIAgent:
 
         normalized_input = self._preflight_codex_input_items(api_kwargs.get("input"))
 
-        tools = api_kwargs.get("tools")
-        normalized_tools = None
-        if tools is not None:
-            if not isinstance(tools, list):
-                raise ValueError("Codex Responses request 'tools' must be a list when provided.")
-            normalized_tools = []
-            for idx, tool in enumerate(tools):
-                if not isinstance(tool, dict):
-                    raise ValueError(f"Codex Responses tools[{idx}] must be an object.")
-                if tool.get("type") != "function":
-                    raise ValueError(f"Codex Responses tools[{idx}] has unsupported type {tool.get('type')!r}.")
+        tools = api_kwargs.get("tools", [])
+        if tools is None:
+            tools = []
+        if not isinstance(tools, list):
+            raise ValueError("Codex Responses request 'tools' must be a list when provided.")
 
-                name = tool.get("name")
-                parameters = tool.get("parameters")
-                if not isinstance(name, str) or not name.strip():
-                    raise ValueError(f"Codex Responses tools[{idx}] is missing a valid name.")
-                if not isinstance(parameters, dict):
-                    raise ValueError(f"Codex Responses tools[{idx}] is missing valid parameters.")
+        normalized_tools = []
+        for idx, tool in enumerate(tools):
+            if not isinstance(tool, dict):
+                raise ValueError(f"Codex Responses tools[{idx}] must be an object.")
+            if tool.get("type") != "function":
+                raise ValueError(f"Codex Responses tools[{idx}] has unsupported type {tool.get('type')!r}.")
 
-                description = tool.get("description", "")
-                if description is None:
-                    description = ""
-                if not isinstance(description, str):
-                    description = str(description)
+            name = tool.get("name")
+            parameters = tool.get("parameters")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"Codex Responses tools[{idx}] is missing a valid name.")
+            if not isinstance(parameters, dict):
+                raise ValueError(f"Codex Responses tools[{idx}] is missing valid parameters.")
 
-                strict = tool.get("strict", False)
-                if not isinstance(strict, bool):
-                    strict = bool(strict)
+            description = tool.get("description", "")
+            if description is None:
+                description = ""
+            if not isinstance(description, str):
+                description = str(description)
 
-                normalized_tools.append(
-                    {
-                        "type": "function",
-                        "name": name.strip(),
-                        "description": description,
-                        "strict": strict,
-                        "parameters": parameters,
-                    }
-                )
+            strict = tool.get("strict", False)
+            if not isinstance(strict, bool):
+                strict = bool(strict)
+
+            normalized_tools.append(
+                {
+                    "type": "function",
+                    "name": name.strip(),
+                    "description": description,
+                    "strict": strict,
+                    "parameters": parameters,
+                }
+            )
 
         store = api_kwargs.get("store", False)
         if store is not False:
@@ -2204,16 +2205,113 @@ class AIAgent:
     def _close_request_openai_client(self, client: Any, *, reason: str) -> None:
         self._close_openai_client(client, reason=reason, shared=False)
 
+    @staticmethod
+    def _responses_event_field(event: Any, field: str, default: Any = None) -> Any:
+        if isinstance(event, dict):
+            return event.get(field, default)
+        return getattr(event, field, default)
+
+    @staticmethod
+    def _responses_output_is_nonempty(response: Any) -> bool:
+        output = getattr(response, "output", None) if response is not None else None
+        return isinstance(output, list) and bool(output)
+
+    def _record_codex_stream_event(
+        self,
+        event: Any,
+        *,
+        output_items: List[tuple[int, int, Any]],
+        text_deltas: List[str],
+        completed_texts: List[str],
+    ) -> None:
+        event_type = self._responses_event_field(event, "type")
+        if event_type == "response.output_item.done":
+            item = self._responses_event_field(event, "item")
+            if item is None:
+                return
+            output_index = self._responses_event_field(event, "output_index")
+            if not isinstance(output_index, int):
+                output_index = len(output_items)
+            output_items.append((output_index, len(output_items), item))
+        elif event_type == "response.output_text.delta":
+            delta = self._responses_event_field(event, "delta", "")
+            if isinstance(delta, str) and delta:
+                text_deltas.append(delta)
+        elif event_type == "response.output_text.done":
+            text = self._responses_event_field(event, "text", "")
+            if isinstance(text, str) and text:
+                completed_texts.append(text)
+
+    def _synthesize_codex_stream_response(
+        self,
+        final_response: Any,
+        *,
+        output_items: List[tuple[int, int, Any]],
+        text_deltas: List[str],
+        completed_texts: List[str],
+    ) -> Any:
+        if self._responses_output_is_nonempty(final_response):
+            return final_response
+
+        ordered_items = [
+            item for _, _, item in sorted(output_items, key=lambda entry: (entry[0], entry[1]))
+        ]
+        stream_text = "".join(text_deltas).strip()
+        if not stream_text:
+            stream_text = "\n".join(
+                text.strip() for text in completed_texts if text.strip()
+            ).strip()
+
+        has_message_text = any(
+            getattr(item, "type", None) == "message" and self._extract_responses_message_text(item)
+            for item in ordered_items
+        )
+        if stream_text and not has_message_text:
+            ordered_items.append(SimpleNamespace(
+                type="message",
+                status="completed",
+                content=[SimpleNamespace(type="output_text", text=stream_text)],
+            ))
+
+        if not ordered_items:
+            return final_response
+
+        return SimpleNamespace(
+            output=ordered_items,
+            output_text=stream_text,
+            usage=getattr(final_response, "usage", None) if final_response is not None else None,
+            status=getattr(final_response, "status", None) if final_response is not None else "completed",
+            model=getattr(final_response, "model", None) if final_response is not None else self.model,
+            error=getattr(final_response, "error", None) if final_response is not None else None,
+            incomplete_details=(
+                getattr(final_response, "incomplete_details", None)
+                if final_response is not None else None
+            ),
+        )
+
     def _run_codex_stream(self, api_kwargs: dict, client: Any = None):
         """Execute one streaming Responses API request and return the final response."""
         active_client = client or self._ensure_primary_openai_client(reason="codex_stream_direct")
         max_stream_retries = 1
         for attempt in range(max_stream_retries + 1):
+            output_items: List[tuple[int, int, Any]] = []
+            text_deltas: List[str] = []
+            completed_texts: List[str] = []
             try:
                 with active_client.responses.stream(**api_kwargs) as stream:
-                    for _ in stream:
-                        pass
-                    return stream.get_final_response()
+                    for event in stream:
+                        self._record_codex_stream_event(
+                            event,
+                            output_items=output_items,
+                            text_deltas=text_deltas,
+                            completed_texts=completed_texts,
+                        )
+                    return self._synthesize_codex_stream_response(
+                        stream.get_final_response(),
+                        output_items=output_items,
+                        text_deltas=text_deltas,
+                        completed_texts=completed_texts,
+                    )
             except RuntimeError as exc:
                 err_text = str(exc)
                 missing_completed = "response.completed" in err_text
@@ -2248,11 +2346,20 @@ class AIAgent:
             return stream_or_response
 
         terminal_response = None
+        output_items: List[tuple[int, int, Any]] = []
+        text_deltas: List[str] = []
+        completed_texts: List[str] = []
         try:
             for event in stream_or_response:
                 event_type = getattr(event, "type", None)
                 if not event_type and isinstance(event, dict):
                     event_type = event.get("type")
+                self._record_codex_stream_event(
+                    event,
+                    output_items=output_items,
+                    text_deltas=text_deltas,
+                    completed_texts=completed_texts,
+                )
                 if event_type not in {"response.completed", "response.incomplete", "response.failed"}:
                     continue
 
@@ -2260,7 +2367,12 @@ class AIAgent:
                 if terminal_response is None and isinstance(event, dict):
                     terminal_response = event.get("response")
                 if terminal_response is not None:
-                    return terminal_response
+                    return self._synthesize_codex_stream_response(
+                        terminal_response,
+                        output_items=output_items,
+                        text_deltas=text_deltas,
+                        completed_texts=completed_texts,
+                    )
         finally:
             close_fn = getattr(stream_or_response, "close", None)
             if callable(close_fn):
@@ -2270,7 +2382,12 @@ class AIAgent:
                     pass
 
         if terminal_response is not None:
-            return terminal_response
+            return self._synthesize_codex_stream_response(
+                terminal_response,
+                output_items=output_items,
+                text_deltas=text_deltas,
+                completed_texts=completed_texts,
+            )
         raise RuntimeError("Responses create(stream=True) fallback did not emit a terminal response.")
 
     def _try_refresh_codex_client_credentials(self, *, force: bool = True) -> bool:

@@ -63,6 +63,16 @@ def _codex_message_response(text: str):
     )
 
 
+def _codex_empty_response():
+    return SimpleNamespace(
+        output=[],
+        usage=SimpleNamespace(input_tokens=5, output_tokens=3, total_tokens=8),
+        status="completed",
+        model="gpt-5-codex",
+        output_text="",
+    )
+
+
 def _codex_tool_call_response():
     return SimpleNamespace(
         output=[
@@ -127,9 +137,10 @@ def _codex_ack_message_response(text: str):
 
 
 class _FakeResponsesStream:
-    def __init__(self, *, final_response=None, final_error=None):
+    def __init__(self, *, final_response=None, final_error=None, events=None):
         self._final_response = final_response
         self._final_error = final_error
+        self._events = list(events or [])
 
     def __enter__(self):
         return self
@@ -138,7 +149,7 @@ class _FakeResponsesStream:
         return False
 
     def __iter__(self):
-        return iter(())
+        return iter(self._events)
 
     def get_final_response(self):
         if self._final_error is not None:
@@ -329,6 +340,63 @@ def test_run_codex_stream_fallback_parses_create_stream_events(monkeypatch):
     assert calls["create"] == 1
     assert create_stream.closed is True
     assert response.output[0].content[0].text == "streamed create ok"
+
+
+def test_run_codex_stream_synthesizes_empty_final_response_from_text_delta(monkeypatch):
+    agent = _build_agent(monkeypatch)
+
+    def _fake_stream(**kwargs):
+        return _FakeResponsesStream(
+            final_response=_codex_empty_response(),
+            events=[
+                SimpleNamespace(type="response.in_progress"),
+                SimpleNamespace(type="response.output_text.delta", delta="stream "),
+                SimpleNamespace(type="response.output_text.delta", delta="ok"),
+                SimpleNamespace(type="response.output_text.done", text="stream ok"),
+                SimpleNamespace(type="response.completed", response=_codex_empty_response()),
+            ],
+        )
+
+    agent.client = SimpleNamespace(
+        responses=SimpleNamespace(
+            stream=_fake_stream,
+            create=lambda **kwargs: _codex_message_response("fallback"),
+        )
+    )
+
+    response = agent._run_codex_stream(_codex_request_kwargs())
+    assert response.output[0].type == "message"
+    assert response.output[0].content[0].text == "stream ok"
+
+    assistant_message, finish_reason = agent._normalize_codex_response(response)
+    assert finish_reason == "stop"
+    assert assistant_message.content == "stream ok"
+
+
+def test_run_codex_create_stream_fallback_synthesizes_empty_terminal_response(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    create_stream = _FakeCreateStream(
+        [
+            SimpleNamespace(type="response.created"),
+            SimpleNamespace(type="response.output_text.delta", delta="fallback "),
+            SimpleNamespace(type="response.output_text.delta", delta="ok"),
+            SimpleNamespace(type="response.completed", response=_codex_empty_response()),
+        ]
+    )
+
+    agent.client = SimpleNamespace(
+        responses=SimpleNamespace(
+            stream=lambda **kwargs: _FakeResponsesStream(
+                final_error=RuntimeError("Didn't receive a `response.completed` event.")
+            ),
+            create=lambda **kwargs: create_stream,
+        )
+    )
+
+    response = agent._run_codex_stream(_codex_request_kwargs())
+    assert create_stream.closed is True
+    assert response.output[0].type == "message"
+    assert response.output[0].content[0].text == "fallback ok"
 
 
 def test_run_conversation_codex_plain_text(monkeypatch):
@@ -538,6 +606,15 @@ def test_preflight_codex_api_kwargs_rejects_unsupported_request_fields(monkeypat
 
     with pytest.raises(ValueError, match="unsupported field"):
         agent._preflight_codex_api_kwargs(kwargs)
+
+
+def test_preflight_codex_api_kwargs_normalizes_none_tools_to_empty_list(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    kwargs = _codex_request_kwargs()
+    kwargs["tools"] = None
+
+    result = agent._preflight_codex_api_kwargs(kwargs)
+    assert result["tools"] == []
 
 
 def test_preflight_codex_api_kwargs_allows_reasoning_and_temperature(monkeypatch):
